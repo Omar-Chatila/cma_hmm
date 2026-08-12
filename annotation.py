@@ -35,6 +35,7 @@ class AnnotationResult:
 
     ``trajectory_collection`` contains the original points plus common output
     columns: ``state``, ``cluster``, ``segment_id`` and ``change_point``.
+    Methods may add columns such as the criteria annotator's ``segment_name``.
     Unmodelled points have ``-1`` for labels and ``False`` for change points.
     """
 

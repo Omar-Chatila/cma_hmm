@@ -21,6 +21,16 @@ hmm_result = hmm.annotate(trajectory_collection)
 bcpa_result = bcpa.annotate(trajectory_collection)
 hybrid_result = hybrid.annotate(trajectory_collection)
 
+with open('../kernelcma/tests/hmm_annotated.pickle', 'wb') as file:
+    pickle.dump(hmm_result.trajectory_collection, file, protocol=pickle.HIGHEST_PROTOCOL)
+
+with open('../kernelcma/tests/bcpa_annotated.pickle', 'wb') as file:
+    pickle.dump(bcpa_result.trajectory_collection, file, protocol=pickle.HIGHEST_PROTOCOL)
+
+with open('../kernelcma/tests/hybrid_annotated.pickle', 'wb') as file:
+    pickle.dump(hybrid_result.trajectory_collection, file, protocol=pickle.HIGHEST_PROTOCOL)
+
+
 bcpa.plot(path="plots/bcpa.png")
 hmm.plot(path="plots/hmm.png")
 hybrid.plot(path="plots/bcpahmm.png")
@@ -46,3 +56,4 @@ comparison = compare_state_feature_summaries(
 )
 
 print(comparison)
+print(state_summary)

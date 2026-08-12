@@ -1,7 +1,17 @@
-"""Common HMM, BCPA, and BCPA-smoothed HMM annotation tools."""
+"""Data-driven and criteria-based trajectory segmentation tools."""
 
 from .BCPA import BCPA
 from .annotation import AnnotationResult, BaseAnnotator, compare_state_feature_summaries, state_feature_summary
+from .criteria import (
+    CriteriaSegmentation,
+    CriterionAnnotator,
+    CriterionConfig,
+    CriterionType,
+    CsvAnnotationOptions,
+    SegmentationRule,
+    SegmentPreference,
+    annotate_trajectory_csv,
+)
 from .hybrid_annotation import BCPAHMM
 from .plot import plot_segments, plot_states
 from .preprocessing import Feature
@@ -12,8 +22,16 @@ __all__ = [
     "BCPA",
     "BCPAHMM",
     "BaseAnnotator",
+    "CriteriaSegmentation",
+    "CriterionAnnotator",
+    "CriterionConfig",
+    "CriterionType",
+    "CsvAnnotationOptions",
     "Feature",
     "HMM",
+    "SegmentationRule",
+    "SegmentPreference",
+    "annotate_trajectory_csv",
     "compare_state_feature_summaries",
     "plot_segments",
     "plot_states",

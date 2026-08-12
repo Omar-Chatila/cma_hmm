@@ -1,0 +1,12 @@
+.RData
+.Rhistory
+.idea/
+.venv/
+__pycache__/
+**/__pycache__/
+build/
+dist/
+plots/
+*.egg-info/
+*.py[cod]
+*.so

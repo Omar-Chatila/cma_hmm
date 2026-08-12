@@ -1,11 +1,15 @@
 [build-system]
-requires = ["setuptools>=64", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = [
+    "scikit-build-core>=0.10",
+    "pybind11>=2.13",
+]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "hmmcma"
-version = "1.1.0"
-description = "Standalone HMM state annotation helpers for movingpandas workflows"
+version = "1.2.0"
+description = "Data-driven and criteria-based trajectory segmentation for MovingPandas"
+readme = "README.md"
 requires-python = ">=3.9"
 authors = [
     { name = "Omar Chatila" },
@@ -22,6 +26,39 @@ dependencies = [
     "scikit-learn",
 ]
 
-[tool.setuptools]
-packages = ["hmmcma"]
-package-dir = { "hmmcma" = "." }
+[tool.scikit-build]
+build-dir = "build/{wheel_tag}"
+cmake.build-type = "Release"
+wheel.packages = []
+sdist.include = [
+    "CMakeLists.txt",
+    "README.md",
+    "__init__.py",
+    "annotation.py",
+    "BCPA.py",
+    "criteria.py",
+    "hybrid_annotation.py",
+    "models.py",
+    "plot.py",
+    "preprocessing.py",
+    "state_annotation.py",
+    "bindings/**",
+    "cpp/**",
+    "docs/**",
+    "segmentationcma/__init__.py",
+    "tests/test_criteria_annotation.py",
+]
+sdist.exclude = [
+    ".RData",
+    ".Rhistory",
+    ".idea/**",
+    ".venv/**",
+    "**/__pycache__/**",
+    "*.egg-info/**",
+    "build/**",
+    "dist/**",
+    "output_states.*",
+    "plots/**",
+    "tests/*.csv",
+    "tests/*.pickle",
+]

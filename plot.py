@@ -56,7 +56,11 @@ def _runs(frame: pd.DataFrame, time_col: str):
         if index != len(frame) and states[index] == states[start]:
             continue
         start_time = pd.Timestamp(timestamps[start])
-        end_time = pd.Timestamp(timestamps[index]) if index < len(frame) else start_time + pd.Timedelta(seconds=final_width)
+        end_time = (
+            pd.Timestamp(timestamps[index])
+            if index < len(frame)
+            else pd.Timestamp(timestamps[-1]) + pd.Timedelta(seconds=final_width)
+        )
         yield states[start], start_time, end_time
         start = index
 
@@ -70,6 +74,7 @@ def plot_states(
     figsize: tuple[float, float] = (12, 9),
     show_legend: bool = True,
     dpi: int = 200,
+    title: str | None = None,
 ) -> None:
     """Save spatial state points and state timelines to ``path``.
 
@@ -84,6 +89,8 @@ def plot_states(
 
     """
     points, id_col = _point_data(annotation)
+    metadata = getattr(annotation, "metadata", {})
+    state_names = metadata.get("state_names", {}) if isinstance(metadata, Mapping) else {}
     for column in (x_col, y_col):
         if column not in points.columns:
             raise ValueError(f"Missing coordinate column {column!r}.")
@@ -98,6 +105,8 @@ def plot_states(
     fig, (trajectory_axis, timeline_axis) = plt.subplots(
         2, 1, figsize=figsize, constrained_layout=True, gridspec_kw={"height_ratios": (3, 1)}
     )
+    if title:
+        fig.suptitle(title)
 
     # A: retain each track's shape with a subtle line, and show state colour
     # directly on its points.
@@ -134,7 +143,10 @@ def plot_states(
     timeline_axis.xaxis.set_major_formatter(mdates.ConciseDateFormatter(timeline_axis.xaxis.get_major_locator()))
 
     if show_legend:
-        handles = [Patch(color=colour, label=f"state {state}") for state, colour in colours.items()]
+        handles = [
+            Patch(color=colour, label=str(state_names.get(state, f"state {state}")))
+            for state, colour in colours.items()
+        ]
         trajectory_axis.legend(handles=handles, title="States", loc="best", fontsize="small")
     output_path = Path(path)
     output_path.parent.mkdir(parents=True, exist_ok=True)

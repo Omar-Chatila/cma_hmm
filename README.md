@@ -1,6 +1,7 @@
 # hmmcma
 
-Behavioural annotation for `movingpandas.TrajectoryCollection` objects.
+Data-driven and criteria-based behavioural segmentation for
+`movingpandas.TrajectoryCollection` objects.
 
 Input collections are expected to expose their trajectory id through
 MovingPandas and to contain projected coordinate columns `utm_x` and `utm_y`.
@@ -20,8 +21,8 @@ bcpa_result = bcpa.annotate(trajectory_collection)
 hybrid_result = hybrid.annotate(trajectory_collection)
 ```
 
-All results contain the selected feature columns plus `state`, `cluster`,
-`segment_id`, and `change_point`.
+All results contain `state`, `cluster`, `segment_id`, and `change_point`.
+Data-driven results also contain their selected feature columns.
 
 `BCPAHMM` fits the HMM normally, uses BCPA for temporal segment boundaries, and
 assigns one HMM state to each BCPA segment. Segment state assignment uses
@@ -51,3 +52,42 @@ counts, change-point counts, and coverage. `state_feature_summary()` reports
 ```python
 hybrid.plot("states.png")
 ```
+
+## Criteria-based segmentation
+
+The criteria engine from the former `segmentationcma` project is bundled into
+this package and built from the same `pyproject.toml`. It accepts labelled
+temporal and geometric rules but returns the same `AnnotationResult` as the
+data-driven annotators:
+
+```python
+from hmmcma import CriterionAnnotator, CriterionConfig, SegmentationRule
+
+resting = CriterionConfig.all_of(
+    [
+        CriterionConfig.minimum_duration(seconds=3600),
+        CriterionConfig.disk(radius_metres=100),
+    ]
+)
+criteria = CriterionAnnotator(
+    [
+        SegmentationRule("resting", resting),
+        SegmentationRule("moving", CriterionConfig.speed(metres_per_second=5)),
+    ]
+)
+
+criteria_result = criteria.annotate(trajectory_collection)
+criteria.plot("criteria-states.png")
+metrics = criteria.evaluate()
+```
+
+Criteria results add `segment_name`, which contains the rule label
+(`resting`, `moving`, or `unclassified`). Numeric `state` values and
+`metadata["state_names"]` make those labels compatible with the common plots
+and metrics. Invalid rows and trajectories with fewer than three valid fixes
+remain in the result with `state == -1`.
+
+The old low-level `annotate_trajectory_csv` function and the
+`segmentationcma` import path remain available for compatibility. See
+[`docs/criteria-segmentation.md`](docs/criteria-segmentation.md) for all
+criteria and CSV options.
