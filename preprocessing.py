@@ -43,6 +43,25 @@ DEFAULT_FEATURES = (
 
 
 @dataclass
+class ColumnConfig:
+    """Column names for the legacy GeoDataFrame HMM interface.
+
+    Feature columns are precomputed by the caller, including custom features
+    such as ``angular_diffusivity``. The modern ``HMM`` API uses ``Feature``.
+    """
+
+    id_cols: str = "individual-local-identifier"
+    time_col: str = "timestamp"
+    geom_col: str = "geometry"
+    provided_dir_col: str = "direction"
+    feature_cols: Sequence[Feature | str] = (*DEFAULT_FEATURES, Feature.TERRAIN)
+
+    @property
+    def id_col(self) -> str:
+        return self.id_cols
+
+
+@dataclass
 class PreparedSequence:
     """One contiguous, feature-complete portion of an individual's track."""
 
