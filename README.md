@@ -7,6 +7,32 @@ Input collections are expected to expose their trajectory id through
 MovingPandas and to contain projected coordinate columns `utm_x` and `utm_y`.
 Timestamps are taken from the point index.
 
+## Segmentation builder
+
+Use one configuration shape when the method is selected by an experiment or
+application setup:
+
+```python
+from hmmcma import SegmentationBuilder
+
+hmm = SegmentationBuilder().hmm(states=3, features=("speed", "turn_angle")).build()
+bcpa = SegmentationBuilder().bcpa(states=4, penalty=8, min_segment_size=3).build()
+hybrid = SegmentationBuilder().bcpahmm(states=3, penalty=8).build()
+
+result = hybrid.create().annotate(trajectory_collection)
+```
+
+The same builder accepts criteria rules:
+
+```python
+criteria = (
+    SegmentationBuilder()
+    .criteria(resting_rule, moving_rule, observation_variance=25)
+    .build()
+)
+result = criteria.create().annotate(trajectory_collection)
+```
+
 ```python
 from hmmcma import BCPA, BCPAHMM, Feature, HMM, compare_state_feature_summaries
 

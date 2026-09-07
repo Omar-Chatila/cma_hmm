@@ -37,6 +37,7 @@ sdist.include = [
     "annotation.py",
     "BCPA.py",
     "criteria.py",
+    "configuration.py",
     "hybrid_annotation.py",
     "models.py",
     "plot.py",
@@ -47,6 +48,7 @@ sdist.include = [
     "docs/**",
     "segmentationcma/__init__.py",
     "tests/test_criteria_annotation.py",
+    "tests/test_configuration.py",
 ]
 sdist.exclude = [
     ".RData",

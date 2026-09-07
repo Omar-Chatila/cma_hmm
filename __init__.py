@@ -12,6 +12,7 @@ from .criteria import (
     SegmentPreference,
     annotate_trajectory_csv,
 )
+from .configuration import SegmentationBuilder, SegmentationConfig, SegmentationMethod
 from .hybrid_annotation import BCPAHMM
 from .plot import plot_segments, plot_states
 from .preprocessing import Feature
@@ -30,6 +31,9 @@ __all__ = [
     "Feature",
     "HMM",
     "SegmentationRule",
+    "SegmentationBuilder",
+    "SegmentationConfig",
+    "SegmentationMethod",
     "SegmentPreference",
     "annotate_trajectory_csv",
     "compare_state_feature_summaries",

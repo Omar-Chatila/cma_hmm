@@ -52,6 +52,7 @@ install(
         __init__.py
         annotation.py
         BCPA.py
+        configuration.py
         criteria.py
         hybrid_annotation.py
         models.py

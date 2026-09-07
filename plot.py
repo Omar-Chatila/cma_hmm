@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
+import re
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
@@ -65,8 +66,10 @@ def _runs(frame: pd.DataFrame, time_col: str):
         start = index
 
 
-def plot_states(
-    annotation,
+def _save_states_figure(
+    points: pd.DataFrame,
+    id_col: str,
+    state_names: Mapping,
     path: str | Path,
     x_col: str = "utm_x",
     y_col: str = "utm_y",
@@ -76,21 +79,9 @@ def plot_states(
     dpi: int = 200,
     title: str | None = None,
 ) -> None:
-    """Save spatial state points and state timelines to ``path``.
+    """Render one already-resolved point frame."""
 
-    Parameters
-    ----------
-    annotation:
-        An :class:`annotation.AnnotationResult` or the annotated
-        ``movingpandas.TrajectoryCollection`` returned by HMM/BCPA.
-    x_col, y_col:
-        Coordinate columns for panel A.  They default to the common UTM
-        coordinates, but any two numeric columns can be used.
-
-    """
-    points, id_col = _point_data(annotation)
-    metadata = getattr(annotation, "metadata", {})
-    state_names = metadata.get("state_names", {}) if isinstance(metadata, Mapping) else {}
+    points = points.copy()
     for column in (x_col, y_col):
         if column not in points.columns:
             raise ValueError(f"Missing coordinate column {column!r}.")
@@ -152,6 +143,86 @@ def plot_states(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output_path, dpi=dpi)
     plt.close(fig)
+
+
+def _trajectory_filename(trajectory_id, used: set[str]) -> str:
+    """Return a filesystem-safe, collision-free trajectory plot filename."""
+
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", str(trajectory_id)).strip("._")
+    stem = stem or "trajectory"
+    candidate = stem
+    suffix = 2
+    while candidate.casefold() in used:
+        candidate = f"{stem}_{suffix}"
+        suffix += 1
+    used.add(candidate.casefold())
+    return f"{candidate}.png"
+
+
+def plot_states(
+    annotation,
+    path: str | Path,
+    x_col: str = "utm_x",
+    y_col: str = "utm_y",
+    cmap: str = "tab20",
+    figsize: tuple[float, float] = (12, 9),
+    show_legend: bool = True,
+    dpi: int = 200,
+    title: str | None = None,
+    per_trajectory_dir: str | Path | None = None,
+) -> None:
+    """Save a combined state plot and optionally one plot per trajectory.
+
+    Parameters
+    ----------
+    annotation:
+        An :class:`annotation.AnnotationResult` or the annotated
+        ``movingpandas.TrajectoryCollection`` returned by HMM/BCPA.
+    x_col, y_col:
+        Coordinate columns for panel A. They default to the common UTM
+        coordinates, but any two numeric columns can be used.
+    per_trajectory_dir:
+        If provided, also save the same spatial/timeline figure for each
+        trajectory in this directory. Filenames are derived safely from the
+        trajectory IDs.
+    """
+
+    points, id_col = _point_data(annotation)
+    metadata = getattr(annotation, "metadata", {})
+    state_names = metadata.get("state_names", {}) if isinstance(metadata, Mapping) else {}
+    figure_options = {
+        "x_col": x_col,
+        "y_col": y_col,
+        "cmap": cmap,
+        "figsize": figsize,
+        "show_legend": show_legend,
+        "dpi": dpi,
+    }
+    _save_states_figure(
+        points,
+        id_col,
+        state_names,
+        path,
+        title=title,
+        **figure_options,
+    )
+
+    if per_trajectory_dir is None:
+        return
+    output_dir = Path(per_trajectory_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    used_filenames: set[str] = set()
+    for trajectory_id, frame in points.groupby(id_col, sort=False, dropna=False):
+        filename = _trajectory_filename(trajectory_id, used_filenames)
+        trajectory_title = str(trajectory_id) if not title else f"{title}\n{trajectory_id}"
+        _save_states_figure(
+            frame,
+            id_col,
+            state_names,
+            output_dir / filename,
+            title=trajectory_title,
+            **figure_options,
+        )
 
 
 # Previous public name kept as a compatibility alias.  The plot is now based

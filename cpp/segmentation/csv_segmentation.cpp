@@ -363,7 +363,7 @@ void segmentOneTrajectory(
     const std::vector<SegmentationRule> &rules,
     double observationVariance)
 {
-    ranges::stable_sort(points,
+    std::stable_sort(points.begin(), points.end(),
                         [](const PointRow &left, const PointRow &right) {
                             return left.time < right.time;
                         });
