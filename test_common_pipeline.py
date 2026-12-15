@@ -10,7 +10,7 @@ trajectory_collection = pickle.load(open("tests/annotated.pickle", "rb"))
 df = trajectory_collection.to_point_gdf()
 df.to_csv("tests/annotated.csv")
 
-features = [Feature.PERSISTENCE_VELOCITY, Feature.DISTANCE, Feature.TURN_ANGLE]
+features = [Feature.PERSISTENCE_VELOCITY]
 NUM_STATES = 3
 
 hmm = HMM(features=features, num_states=NUM_STATES)

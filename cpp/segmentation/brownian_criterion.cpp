@@ -760,7 +760,7 @@ CriterionSegmentation * getSegmentation(const Trajectory * trajectory, StartStop
 
 CriterionSegmentation * getSegmentation(const Trajectory * trajectory, vector<pair<StartStop, bool> > &ssv)
 {
-    int s = trajectory->getSize()-1;
+    int s = trajectory->getSize();
     assert(s>1);
 
     //init tables

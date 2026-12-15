@@ -605,7 +605,7 @@ def benchmark_runs(
         raise ValueError("n_iter and random_seed_count must be at least one.")
     seeds = tuple(range(random_seed_count))
     speed_turn = (Feature.SPEED, Feature.TURN_ANGLE)
-    movement = (Feature.SPEED, Feature.DISTANCE, Feature.TURN_ANGLE)
+    movement = (Feature.PERSISTENCE_VELOCITY, Feature.TURNING_VELOCITY)
     runs: list[BenchmarkRun] = [
         BenchmarkRun(
             "hmm_speed_turn_scaled",

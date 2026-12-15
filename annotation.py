@@ -91,8 +91,10 @@ def _summary_feature_names(
     names = []
     for feature in configured:
         name = _coerce_feature_name(feature)
-        if name not in names:
-            names.append(name)
+        expanded = ("direction_sin", "direction_cos") if name == "direction" and "direction_sin" in points else (name,)
+        for column in expanded:
+            if column not in names:
+                names.append(column)
     if not names:
         raise ValueError("No feature columns were selected for the state summary.")
 
@@ -169,9 +171,25 @@ class BaseAnnotator(ABC):
         self,
         features: Iterable[Feature | str] | None = None,
         max_gap_factor: float = 5.0,
+        sampling_rtol: float = 0.1,
+        sampling_atol: float = 1.0,
+        min_direction_distance: float = 0.0,
+        sampling_interval_seconds: float | None = None,
+        split_by_sampling: bool = True,
     ):
+        for name, value in (("max_gap_factor", max_gap_factor), ("sampling_rtol", sampling_rtol),
+                            ("sampling_atol", sampling_atol), ("min_direction_distance", min_direction_distance)):
+            if not np.isfinite(value) or value < 0 or (name == "max_gap_factor" and value == 0):
+                raise ValueError(f"{name} must be finite and {'positive' if name == 'max_gap_factor' else 'non-negative'}.")
         self.features = normalise_features(features) if features is not None else None
         self.max_gap_factor = max_gap_factor
+        self.sampling_rtol = sampling_rtol
+        self.sampling_atol = sampling_atol
+        if sampling_interval_seconds is not None and (not np.isfinite(sampling_interval_seconds) or sampling_interval_seconds <= 0):
+            raise ValueError("sampling_interval_seconds must be finite and positive.")
+        self.split_by_sampling = split_by_sampling
+        self.sampling_interval_seconds = sampling_interval_seconds
+        self.min_direction_distance = min_direction_distance
         self.last_result: AnnotationResult | None = None
 
     @property
@@ -184,6 +202,11 @@ class BaseAnnotator(ABC):
             trajectory_collection,
             features=self.features,
             max_gap_factor=self.max_gap_factor,
+            sampling_rtol=self.sampling_rtol,
+            sampling_atol=self.sampling_atol,
+            min_direction_distance=self.min_direction_distance,
+            sampling_interval_seconds=self.sampling_interval_seconds,
+            split_by_sampling=self.split_by_sampling,
         )
 
     @staticmethod
@@ -193,6 +216,25 @@ class BaseAnnotator(ABC):
         points["cluster"] = -1
         points["segment_id"] = -1
         points["change_point"] = False
+
+    @staticmethod
+    def add_state_runs(prepared: PreparedTrajectories) -> None:
+        """Identify contiguous labels without joining across sequence barriers."""
+        points = prepared.points
+        points["state_run_id"] = -1
+        next_run = 0
+        for _, group in points.groupby(prepared.id_col, sort=False):
+            previous_state, previous_sequence = None, None
+            for index, row in group.iterrows():
+                state, sequence = int(row["state"]), int(row["sequence_id"])
+                if state < 0:
+                    previous_state, previous_sequence = None, None
+                    continue
+                if state != previous_state or sequence != previous_sequence:
+                    run_id = next_run
+                    next_run += 1
+                points.at[index, "state_run_id"] = run_id
+                previous_state, previous_sequence = state, sequence
 
     def plot(self, path, annotation: AnnotationResult | mpd.TrajectoryCollection | None = None, **kwargs) -> None:
         """Save a state plot to ``path`` from this method's latest result."""
@@ -225,10 +267,13 @@ class BaseAnnotator(ABC):
         if target is None:
             raise ValueError("Call annotate() first or pass an annotation result to evaluate().")
         collection = target.trajectory_collection if isinstance(target, AnnotationResult) else target
+        print("[hmmcma] evaluation: collecting and sorting points", flush=True)
         points = self._evaluation_points(collection)
         self._require_evaluation_columns(points)
 
+        print("[hmmcma] evaluation: segment summaries", flush=True)
         segment_id_summary = self._segment_id_summary(points, collection)
+        print("[hmmcma] evaluation: state-run summaries", flush=True)
         state_run_summary = self._state_run_summary(points, collection)
         primary_basis = self.evaluation_segment_basis()
         summaries = {
@@ -286,8 +331,26 @@ class BaseAnnotator(ABC):
 
     def finalise_result(self, result: AnnotationResult) -> AnnotationResult:
         """Attach shared metrics and store the latest result."""
+        print("[hmmcma] finalisation: transition counts", flush=True)
+        result.metadata.setdefault("features", tuple(f.value for f in normalise_features(self.features)))
+        if "sampling_models" in result.metadata:
+            points = result.trajectory_collection.to_point_gdf()
+            count = len(result.metadata["state_names"])
+            counts = np.zeros((count, count), dtype=int)
+            for _, group in points.groupby([result.trajectory_collection.get_traj_id_col(), "sequence_id"], sort=False):
+                states = group["state"].to_numpy(int)
+                a, b = states[:-1], states[1:]
+                valid = (a >= 0) & (b >= 0)
+                np.add.at(counts, (a[valid], b[valid]), 1)
+            totals = counts.sum(axis=1, keepdims=True)
+            matrix = np.divide(counts, totals, out=np.full(counts.shape, np.nan), where=totals > 0)
+            result.metadata["final_label_transition_counts"] = counts
+            result.metadata["final_label_transition_matrix"] = matrix
+            result.metadata["final_transition_scope"] = "empirical adjacent final labels within prepared sequences; pooled rates"
         result.metadata["evaluation"] = self.evaluate(result)
+        print("[hmmcma] evaluation finished; state feature summary starting", flush=True)
         result.metadata["state_feature_summary"] = self.state_feature_summary(result)
+        print("[hmmcma] state feature summary finished", flush=True)
         self.last_result = result
         return result
 
@@ -358,27 +421,31 @@ class BaseAnnotator(ABC):
         transition_count = 0
 
         for trajectory_id, group in groups:
-            run_rows = []
+            # Work with scalar arrays and positional slices, avoiding per-row
+            # Series creation and reconstruction of entire runs as DataFrames.
+            states = pd.to_numeric(group["state"], errors="coerce").to_numpy(dtype=float)
+            sequences = group["sequence_id"].to_numpy() if "sequence_id" in group else [None] * len(group)
+            start = None
             previous_state = None
-            for _, row in group.iterrows():
-                state = pd.to_numeric(pd.Series([row["state"]]), errors="coerce").iloc[0]
-                state = int(state) if pd.notna(state) and state >= 0 else None
+            previous_sequence = None
+            for position, (value, sequence) in enumerate(zip(states, sequences)):
+                state = int(value) if pd.notna(value) and value >= 0 else None
                 if state is None:
-                    if run_rows:
-                        records.append(cls._segment_record(pd.DataFrame(run_rows), trajectory_id))
-                        run_rows = []
+                    if start is not None:
+                        records.append(cls._segment_record(group.iloc[start:position], trajectory_id))
+                        start = None
                     previous_state = None
                     continue
-                if previous_state is None or state != previous_state:
-                    if run_rows:
-                        records.append(cls._segment_record(pd.DataFrame(run_rows), trajectory_id))
-                        transition_count += 1
-                    run_rows = [row]
+                separate = sequence is not None and sequence != previous_sequence
+                if previous_state is None or state != previous_state or separate:
+                    if start is not None:
+                        records.append(cls._segment_record(group.iloc[start:position], trajectory_id))
+                        transition_count += int(not separate)
+                    start = position
                     previous_state = state
-                else:
-                    run_rows.append(row)
-            if run_rows:
-                records.append(cls._segment_record(pd.DataFrame(run_rows), trajectory_id))
+                previous_sequence = sequence
+            if start is not None:
+                records.append(cls._segment_record(group.iloc[start:], trajectory_id))
 
         summary = cls._summarise_segments(records)
         summary["transition_count"] = transition_count

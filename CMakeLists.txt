@@ -56,6 +56,7 @@ install(
         criteria.py
         hybrid_annotation.py
         models.py
+        movement_hmm.py
         plot.py
         preprocessing.py
         state_annotation.py

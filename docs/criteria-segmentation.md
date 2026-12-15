@@ -91,6 +91,7 @@ C.turning_angle(90)                   # degrees
 C.turning_angle_with_outliers(90, 1)
 C.heading(90)                         # degrees
 C.heading_with_outliers(90, 1)
+C.heading_with_outlier_fraction(90, 0.2)  # fraction of inclusive segment fixes; circular range
 C.disk(250)                           # radius in metres
 
 C.all_of([C.minimum_duration(3600), C.disk(250)])

@@ -27,6 +27,7 @@ PYBIND11_MODULE(_segmentation_core, m)
             "HEADING_WITH_OUTLIERS",
             CriterionType::HeadingWithOutliers
         )
+        .value("HEADING_WITH_OUTLIER_FRACTION", CriterionType::HeadingWithOutlierFraction)
         .value("DISK", CriterionType::Disk)
         .value("CONJUNCTION", CriterionType::Conjunction)
         .value("DISJUNCTION", CriterionType::Disjunction)
@@ -111,6 +112,9 @@ PYBIND11_MODULE(_segmentation_core, m)
             py::arg("degrees"),
             py::arg("outliers")
         )
+        .def_static("heading_with_outlier_fraction",
+            &CriterionConfig::headingWithOutlierFraction, py::arg("degrees"), py::arg("fraction"))
+        .def_readonly("outlier_fraction", &CriterionConfig::outlierFraction)
         .def_static(
             "disk",
             &CriterionConfig::disk,

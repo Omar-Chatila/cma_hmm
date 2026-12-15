@@ -16,6 +16,7 @@ enum class CriterionType
     TurningAngleWithOutliers,
     Heading,
     HeadingWithOutliers,
+    HeadingWithOutlierFraction,
     Disk,
     Conjunction,
     Disjunction,
@@ -28,6 +29,7 @@ struct CriterionConfig
     double threshold = 0.0;
     unsigned int outlierCount = 0;
     std::vector<CriterionConfig> children;
+    double outlierFraction = 0.0;
 
     static CriterionConfig minimumHops(unsigned int hops);
     static CriterionConfig maximumHops(unsigned int hops);
@@ -41,6 +43,7 @@ struct CriterionConfig
     static CriterionConfig heading(double degrees);
     static CriterionConfig headingWithOutliers(double degrees,
                                                unsigned int outliers);
+    static CriterionConfig headingWithOutlierFraction(double degrees, double fraction);
     static CriterionConfig disk(double radiusMetres);
     static CriterionConfig allOf(std::vector<CriterionConfig> criteria);
     static CriterionConfig anyOf(std::vector<CriterionConfig> criteria);

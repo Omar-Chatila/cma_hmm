@@ -24,6 +24,7 @@ dependencies = [
     "numpy",
     "pandas",
     "scikit-learn",
+    "scipy",
 ]
 
 [tool.scikit-build]
@@ -40,6 +41,7 @@ sdist.include = [
     "configuration.py",
     "hybrid_annotation.py",
     "models.py",
+    "movement_hmm.py",
     "plot.py",
     "preprocessing.py",
     "state_annotation.py",
@@ -50,6 +52,7 @@ sdist.include = [
     "tests/test_criteria_annotation.py",
     "tests/test_configuration.py",
     "tests/test_legacy_hmm.py",
+    "tests/test_movement_hmm.py",
 ]
 sdist.exclude = [
     ".RData",
