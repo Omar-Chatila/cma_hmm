@@ -31,15 +31,16 @@ class Feature(str, Enum):
     DIRECTION = "direction"
     ANGULAR_DIFFERENCE = "angular_difference"
     TURN_ANGLE = "turn_angle"
+    SIGNED_TURN_ANGLE = "signed_turn_angle"
     PERSISTENCE_VELOCITY = "persistence_velocity"
-    TERRAIN = "terrain"
+    TURNING_VELOCITY = "turning_velocity"
+    ACCELERATION = "acceleration"
+    TERRAIN = "terrain"  # Retained only to give old callers an explicit error.
 
 
-DEFAULT_FEATURES = (
-    Feature.DISTANCE,
-    Feature.ANGULAR_DIFFERENCE,
-    Feature.SPEED,
-)
+# Compact movement baseline. Additional dimensions are explicit ablations,
+# rather than assumed improvements over persistence alone.
+DEFAULT_FEATURES = (Feature.PERSISTENCE_VELOCITY,)
 
 
 @dataclass
@@ -54,7 +55,7 @@ class ColumnConfig:
     time_col: str = "timestamp"
     geom_col: str = "geometry"
     provided_dir_col: str = "direction"
-    feature_cols: Sequence[Feature | str] = (*DEFAULT_FEATURES, Feature.TERRAIN)
+    feature_cols: Sequence[Feature | str] = DEFAULT_FEATURES
 
     @property
     def id_col(self) -> str:
@@ -67,6 +68,8 @@ class PreparedSequence:
 
     trajectory_id: object
     frame: pd.DataFrame
+    sampling_interval_seconds: float | None = None
+    sampling_block_id: int = -1
 
     @property
     def row_ids(self) -> np.ndarray:
@@ -84,10 +87,11 @@ class PreparedTrajectories:
     index_name: str | None
     geometry_col: str
     crs: object
+    metadata: dict | None = None
 
     def to_trajectory_collection(self) -> mpd.TrajectoryCollection:
         """Build an annotated collection without exposing implementation keys."""
-        output = self.points.drop(columns=["_hmmcma_row_id"], errors="ignore").copy()
+        output = self.points.drop(columns=[c for c in self.points if c.startswith("_hmmcma_") and c != self.time_col], errors="ignore").copy()
         output = gpd.GeoDataFrame(output, geometry=self.geometry_col, crs=self.crs)
         output = output.set_index(self.time_col)
         output.index.name = self.index_name
@@ -112,6 +116,22 @@ def normalise_features(features: Iterable[Feature | str] | Feature | str | None)
             result.append(value)
     if not result:
         raise ValueError("At least one feature must be selected.")
+    if Feature.TERRAIN in result:
+        raise ValueError("Terrain class IDs are not movement features; remove 'terrain'.")
+    for pair in ((Feature.DISTANCE, Feature.SPEED),
+                 (Feature.ANGULAR_DIFFERENCE, Feature.TURN_ANGLE),
+                 (Feature.SIGNED_TURN_ANGLE, Feature.TURN_ANGLE),
+                 (Feature.SIGNED_TURN_ANGLE, Feature.ANGULAR_DIFFERENCE)):
+        if set(pair).issubset(result):
+            raise ValueError(f"Redundant features: choose one of {pair[0].value} and {pair[1].value}.")
+    if Feature.PERSISTENCE_VELOCITY in result and set(result).intersection(
+            {Feature.SPEED, Feature.DISTANCE}) and set(result).intersection(
+            {Feature.TURN_ANGLE, Feature.ANGULAR_DIFFERENCE, Feature.SIGNED_TURN_ANGLE}):
+        raise ValueError("Redundant features: persistence is already derived from speed and turn angle.")
+    if {Feature.PERSISTENCE_VELOCITY, Feature.TURNING_VELOCITY}.issubset(result):
+        if set(result).intersection({Feature.DISTANCE, Feature.SPEED, Feature.TURN_ANGLE,
+                                     Feature.ANGULAR_DIFFERENCE, Feature.SIGNED_TURN_ANGLE}):
+            raise ValueError("Persistence/turning velocity already encode speed and turning; choose one representation.")
     return tuple(result)
 
 
@@ -122,140 +142,221 @@ def _resolve_trajectory_id(trajectory_collection: mpd.TrajectoryCollection, poin
     return id_col
 
 
-def _temporary_utm_collection(points: gpd.GeoDataFrame, id_col: str, time_col: str) -> mpd.TrajectoryCollection:
-    """Make a temporary planar collection used only for movingpandas features."""
-    temporary = points.copy()
-    temporary["geometry"] = gpd.points_from_xy(temporary["_hmmcma_x"], temporary["_hmmcma_y"])
-    temporary = gpd.GeoDataFrame(temporary, geometry="geometry", crs="EPSG:3857")
-    return mpd.TrajectoryCollection(temporary, traj_id_col=id_col, t=time_col)
+def fit_feature_scaler(values: np.ndarray, feature_names: Sequence[str]):
+    """Standardise linear dimensions while preserving the unit-circle metric."""
+    from sklearn.preprocessing import StandardScaler
+    scaler = StandardScaler().fit(values)
+    for index, name in enumerate(feature_names):
+        if name.split(":")[-1] in {"direction_sin", "direction_cos"}:
+            scaler.mean_[index] = 0.0
+            scaler.scale_[index] = 1.0
+    return scaler
 
 
-def _add_movingpandas_features(
-    points: gpd.GeoDataFrame, features: Sequence[Feature], id_col: str, time_col: str
-) -> gpd.GeoDataFrame:
-    """Use movingpandas' vectorised trajectory methods on UTM-derived geometry."""
-    needed = set(features)
-    if Feature.TURN_ANGLE in needed:
-        needed.add(Feature.ANGULAR_DIFFERENCE)
-    if not needed.intersection(
-        {Feature.DISTANCE, Feature.SPEED, Feature.DIRECTION, Feature.ANGULAR_DIFFERENCE}
-    ):
-        return points
-
-    temporary_collection = _temporary_utm_collection(points, id_col, time_col)
-    if Feature.DISTANCE in needed:
-        temporary_collection.add_distance(overwrite=True, name=Feature.DISTANCE.value)
-    if Feature.SPEED in needed:
-        temporary_collection.add_speed(overwrite=True, name=Feature.SPEED.value)
-    if Feature.DIRECTION in needed or Feature.ANGULAR_DIFFERENCE in needed:
-        temporary_collection.add_direction(overwrite=True, name=Feature.DIRECTION.value)
-    if Feature.ANGULAR_DIFFERENCE in needed:
-        temporary_collection.add_angular_difference(overwrite=True, name=Feature.ANGULAR_DIFFERENCE.value)
-
-    calculated = temporary_collection.to_point_gdf().reset_index(drop=True)
-    calculated = calculated.set_index("_hmmcma_row_id")
-    for feature in (
-        Feature.DISTANCE,
-        Feature.SPEED,
-        Feature.DIRECTION,
-        Feature.ANGULAR_DIFFERENCE,
-    ):
-        if feature in needed:
-            points[feature.value] = points["_hmmcma_row_id"].map(calculated[feature.value])
-    if Feature.TURN_ANGLE in features:
-        points[Feature.TURN_ANGLE.value] = np.deg2rad(
-            points[Feature.ANGULAR_DIFFERENCE.value].fillna(0.0)
-        )
-    return points
+def model_feature_names(features=None) -> tuple[str, ...]:
+    """Absolute headings use a unit-circle embedding, never linear degrees."""
+    return tuple(name for feature in normalise_features(features)
+                 for name in (("direction_sin", "direction_cos")
+                              if feature is Feature.DIRECTION else (feature.value,)))
 
 
-def _add_persistence_velocity(points: gpd.GeoDataFrame, id_col: str) -> None:
-    """Add velocity projected onto the previous unit direction for each track."""
-    result = pd.Series(0.0, index=points.index)
-    for _, group in points.groupby(id_col, sort=False):
-        x = group["_hmmcma_x"].to_numpy(dtype=float)
-        y = group["_hmmcma_y"].to_numpy(dtype=float)
-        dx = np.diff(x, prepend=x[0])
-        dy = np.diff(y, prepend=y[0])
-        lengths = np.hypot(dx, dy)
-        unit_x = np.divide(dx, lengths, out=np.zeros_like(dx), where=lengths > 0)
-        unit_y = np.divide(dy, lengths, out=np.zeros_like(dy), where=lengths > 0)
-        persistence = dx * np.roll(unit_x, 1) + dy * np.roll(unit_y, 1)
-        persistence[0] = 0.0
-        result.loc[group.index] = persistence
-    points[Feature.PERSISTENCE_VELOCITY.value] = result
+def _movement_features(frame: pd.DataFrame, time_col: str, min_direction_distance: float) -> pd.DataFrame:
+    """Backward-looking steps. First steps and undefined directions remain NaN.
+
+    Heading is clockwise from north. Signed turn is current minus previous
+    heading in [-pi, pi); persistence = speed*cos(turn), lateral/turning
+    velocity = speed*sin(turn). Both velocities have units m/s.
+    """
+    frame = frame.copy()
+    blocks = frame["sampling_block_id"]
+    grouped = frame.groupby(blocks, sort=False)
+    first = blocks.ne(blocks.shift()).to_numpy()
+    dx = grouped["_hmmcma_x"].diff().to_numpy(float)
+    dy = grouped["_hmmcma_y"].diff().to_numpy(float)
+    dt = grouped[time_col].diff().dt.total_seconds().to_numpy(float)
+    distance = np.hypot(dx, dy)
+    speed = distance / dt
+    direction = np.arctan2(dx, dy)
+    direction[~(distance > min_direction_distance)] = np.nan
+    previous = np.roll(direction, 1)
+    previous[first] = np.nan
+    turn = (direction - previous + np.pi) % (2 * np.pi) - np.pi
+    frame["distance"] = distance
+    frame["speed"] = speed
+    frame["direction"] = np.rad2deg(direction) % 360
+    frame["direction_sin"] = np.sin(direction)
+    frame["direction_cos"] = np.cos(direction)
+    # Both unsigned aliases express the same quantity, in radians/degrees.
+    frame["turn_angle"] = np.abs(turn)
+    frame["signed_turn_angle"] = turn
+    frame["angular_difference"] = np.rad2deg(np.abs(turn))
+    frame["persistence_velocity"] = speed * np.cos(turn)
+    frame["turning_velocity"] = speed * np.sin(turn)
+    # A stationary current step projects to zero if a previous direction exists.
+    stationary = (distance == 0) & np.isfinite(previous)
+    frame.loc[stationary, ["persistence_velocity", "turning_velocity"]] = 0.0
+    frame["acceleration"] = pd.Series(speed, index=frame.index).groupby(blocks, sort=False).diff() / dt
+    return frame
 
 
-def _split_on_gaps(frame: pd.DataFrame, time_col: str, max_gap_factor: float) -> list[pd.DataFrame]:
-    """Split a track at gaps larger than a multiple of its median interval."""
+def _sampling_blocks(frame, time_col, max_gap_factor, sampling_rtol, sampling_atol, sampling_interval_seconds=None):
+    """Partition intervals around an anchored cadence, allowing clock jitter.
+
+    Each block includes its preceding fix as a feature anchor only. No step,
+    direction or acceleration is borrowed from a preceding sampling block.
+    Anchoring the tolerance prevents gradual drift from joining unlike rates.
+    Single-interval blocks are retained; no interpolation is performed.
+    """
     if len(frame) < 2:
-        return []
-    deltas = frame[time_col].diff().dt.total_seconds()
-    positive = deltas[deltas > 0]
-    if positive.empty:
-        return [frame]
-    threshold = float(positive.median()) * max_gap_factor
-    starts = np.flatnonzero((deltas > threshold).to_numpy())
-    boundaries = [0, *starts.tolist(), len(frame)]
-    return [frame.iloc[start:end].copy() for start, end in zip(boundaries, boundaries[1:]) if end - start >= 2]
+        return
+    dt = frame[time_col].diff().dt.total_seconds().to_numpy(float)
+    positive = dt[dt > 0]
+    if not len(positive):
+        return
+    if sampling_interval_seconds is not None:
+        matching = np.isfinite(dt) & (dt > 0) & (
+            np.abs(dt - sampling_interval_seconds) <= sampling_atol + sampling_rtol * sampling_interval_seconds)
+        positions = np.flatnonzero(matching)
+        for run in np.split(positions, np.flatnonzero(np.diff(positions) > 1) + 1):
+            if len(run):
+                yield frame.iloc[run[0] - 1:run[-1] + 1].copy()
+        return
+    gap_limit = np.median(positive) * max_gap_factor
+    isolated_gap = np.zeros(len(dt), dtype=bool)
+    for i in range(1, len(dt)):
+        neighbours = [dt[j] for j in (i - 1, i + 1) if 1 <= j < len(dt)]
+        supported = any(abs(dt[i] - other) <= sampling_atol + sampling_rtol * dt[i]
+                        for other in neighbours)
+        isolated_gap[i] = dt[i] > gap_limit and not supported
+    start, cadence = None, None
+    for i in range(1, len(frame)):
+        interval = dt[i]
+        if not np.isfinite(interval) or interval <= 0 or isolated_gap[i]:
+            if start is not None:
+                yield frame.iloc[start - 1:i].copy()
+            start, cadence = None, None
+            continue
+        if start is None:
+            start, cadence = i, interval
+        elif abs(interval - cadence) > sampling_atol + sampling_rtol * cadence:
+            yield frame.iloc[start - 1:i].copy()
+            start, cadence = i, interval
+    if start is not None:
+        yield frame.iloc[start - 1:].copy()
 
 
 def prepare_trajectory_collection(
     trajectory_collection: mpd.TrajectoryCollection,
     features: Iterable[Feature | str] | Feature | str | None = None,
     max_gap_factor: float = 5.0,
+    sampling_rtol: float = 0.1,
+    sampling_atol: float = 1.0,
+    min_direction_distance: float = 0.0,
+    sampling_interval_seconds: float | None = None,
+    split_by_sampling: bool = True,
 ) -> PreparedTrajectories:
-    """Apply the shared UTM feature and gap preprocessing pipeline."""
-    if max_gap_factor <= 0:
-        raise ValueError("max_gap_factor must be positive.")
+    """Prepare cadence-homogeneous, contiguous, finite movement sequences.
 
+    With split_by_sampling=False, keep each valid trajectory run intact, including
+    irregular intervals and long gaps; actual elapsed seconds define velocities.
+    Invalid fixes are barriers, never dropped before calculating movement.
+    max_gap_factor remains an additional gap guard; rate changes below that
+    factor also split. Tolerances are relative and seconds, respectively.
+    """
+    for name, value in (("max_gap_factor", max_gap_factor), ("sampling_rtol", sampling_rtol),
+                        ("sampling_atol", sampling_atol), ("min_direction_distance", min_direction_distance)):
+        if not np.isfinite(value) or value < 0 or (name == "max_gap_factor" and value == 0):
+            raise ValueError(f"{name} must be finite and {'positive' if name == 'max_gap_factor' else 'non-negative'}.")
+    if sampling_interval_seconds is not None and (not np.isfinite(sampling_interval_seconds) or sampling_interval_seconds <= 0):
+        raise ValueError("sampling_interval_seconds must be finite and positive.")
+    if not isinstance(split_by_sampling, bool):
+        raise ValueError("split_by_sampling must be boolean.")
+    if not split_by_sampling and sampling_interval_seconds is not None:
+        raise ValueError("An explicit sampling interval requires split_by_sampling=True.")
     features = normalise_features(features)
+    names = model_feature_names(features)
+    print("[hmmcma] preprocessing: collecting fixes", flush=True)
     source = trajectory_collection.to_point_gdf().copy()
     id_col = _resolve_trajectory_id(trajectory_collection, source)
-    index_name = source.index.name
     geometry_col = source.geometry.name
-
     points = source.reset_index(drop=True).copy()
     points[INTERNAL_TIME_COL] = pd.to_datetime(source.index.to_numpy())
     points["_hmmcma_row_id"] = np.arange(len(points), dtype=int)
     for column in (PROJECTED_X_COL, PROJECTED_Y_COL):
-        if column not in points.columns:
+        if column not in points:
             raise ValueError(f"Required projected coordinate column {column!r} is missing.")
     points["_hmmcma_x"] = pd.to_numeric(points[PROJECTED_X_COL], errors="coerce")
     points["_hmmcma_y"] = pd.to_numeric(points[PROJECTED_Y_COL], errors="coerce")
-
-    valid = points.dropna(subset=["_hmmcma_x", "_hmmcma_y", INTERNAL_TIME_COL]).copy()
-    valid = valid.sort_values([id_col, INTERNAL_TIME_COL]).reset_index(drop=True)
-    valid = _add_movingpandas_features(valid, features, id_col, INTERNAL_TIME_COL)
-    if Feature.PERSISTENCE_VELOCITY in features:
-        _add_persistence_velocity(valid, id_col)
-    if Feature.TERRAIN in features and Feature.TERRAIN.value not in valid.columns:
-        raise ValueError("Feature.TERRAIN was requested, but no 'terrain' column is present.")
-
-    for feature in features:
-        if feature.value not in points.columns:
-            points[feature.value] = np.nan
-        values = valid.set_index("_hmmcma_row_id")[feature.value]
-        points[feature.value] = points["_hmmcma_row_id"].map(values)
-
-    sequences: list[PreparedSequence] = []
-    for trajectory_id, group in valid.groupby(id_col, sort=False):
-        for sequence in _split_on_gaps(group, INTERNAL_TIME_COL, max_gap_factor):
-            sequences.append(PreparedSequence(trajectory_id=trajectory_id, frame=sequence))
-
-    points = points.sort_values([id_col, INTERNAL_TIME_COL]).reset_index(drop=True)
+    calculated_names = [f.value for f in Feature if f is not Feature.TERRAIN] + ["direction_sin", "direction_cos"]
+    for name in calculated_names:
+        points[name] = np.nan
+    points["sampling_block_id"] = -1
+    points["sampling_interval_seconds"] = np.nan
+    points["sequence_id"] = -1
+    sequences, block_records, blocks = [], [], []
+    next_block = 0
+    print(f"[hmmcma] preprocessing: splitting {len(points)} fixes into sampling blocks", flush=True)
+    for trajectory_id, group in points.groupby(id_col, sort=False):
+        # MovingPandas orders fixes already. Keep invalid fixes in place as barriers.
+        usable = (np.isfinite(group[["_hmmcma_x", "_hmmcma_y"]]).all(axis=1)
+                  & group[INTERNAL_TIME_COL].notna()
+                  & ~group[INTERNAL_TIME_COL].duplicated(keep=False))
+        run_id = (~usable).cumsum()
+        for _, run in group.loc[usable].groupby(run_id[usable], sort=False):
+            candidates = (_sampling_blocks(run, INTERNAL_TIME_COL, max_gap_factor, sampling_rtol, sampling_atol,
+                                           sampling_interval_seconds) if split_by_sampling else [run.copy()])
+            for block in candidates:
+                if len(block) < 2:
+                    continue
+                cadence = float(block[INTERNAL_TIME_COL].diff().dt.total_seconds().median())
+                block["sampling_block_id"] = next_block
+                block["sampling_interval_seconds"] = cadence
+                blocks.append(block)
+                block_records.append({"sampling_block_id": next_block, "trajectory_id": str(trajectory_id),
+                                      "interval_seconds": cadence, "num_steps": len(block) - 1})
+                next_block += 1
+    print(f"[hmmcma] preprocessing: {len(blocks)} sampling blocks; movement features starting", flush=True)
+    if blocks:
+        # Batch derivatives avoid thousands of per-block DataFrame operations.
+        # Repeated anchor rows have distinct block identities and are discarded
+        # before attaching features to original rows.
+        values = _movement_features(pd.concat(blocks, ignore_index=True), INTERNAL_TIME_COL,
+                                    min_direction_distance)
+        observations = values.loc[values["sampling_block_id"].eq(values["sampling_block_id"].shift())].copy()
+        row_ids = observations["_hmmcma_row_id"].to_numpy(int)
+        attached = [*calculated_names, "sampling_block_id", "sampling_interval_seconds"]
+        points.loc[row_ids, attached] = observations[attached].to_numpy()
+        finite = np.isfinite(observations[list(names)].to_numpy(float)).all(axis=1)
+        new_block = observations["sampling_block_id"].ne(observations["sampling_block_id"].shift()).to_numpy()
+        finite_runs = np.cumsum(~finite | new_block)
+        for _, selected in observations.loc[finite].groupby(finite_runs[finite], sort=False):
+            sequence_id = len(sequences)
+            points.loc[selected["_hmmcma_row_id"].to_numpy(int), "sequence_id"] = sequence_id
+            sequences.append(PreparedSequence(
+                selected[id_col].iloc[0], selected.copy(),
+                float(selected["sampling_interval_seconds"].iloc[0]),
+                int(selected["sampling_block_id"].iloc[0])))
+    print(f"[hmmcma] preprocessing: movement features finished; {len(sequences)} sequences", flush=True)
     return PreparedTrajectories(
         points=gpd.GeoDataFrame(points, geometry=geometry_col, crs=source.crs),
-        sequences=sequences,
-        id_col=id_col,
-        time_col=INTERNAL_TIME_COL,
-        index_name=index_name,
-        geometry_col=geometry_col,
-        crs=source.crs,
+        sequences=sequences, id_col=id_col, time_col=INTERNAL_TIME_COL,
+        index_name=source.index.name, geometry_col=geometry_col, crs=source.crs,
+        metadata={"sampling_strategy": ("unfiltered" if not split_by_sampling else
+                                        "target_rate" if sampling_interval_seconds is not None else "constant_rate"),
+                  "target_sampling_interval_seconds": sampling_interval_seconds, "sampling_rtol": sampling_rtol,
+                  "sampling_atol_seconds": sampling_atol, "max_gap_factor": max_gap_factor,
+                  "min_direction_distance_metres": min_direction_distance,
+                  "sampling_blocks": block_records, "model_features": names,
+                  "feature_units": {"speed": "m/s", "persistence_velocity": "m/s",
+                                    "turning_velocity": "m/s", "acceleration": "m/s^2",
+                                    "distance": "metres", "signed_turn_angle": "radians",
+                                    "turn_angle": "radians", "direction": "degrees"}},
     )
 
 
-def feature_matrix(sequence: PreparedSequence, features: Iterable[Feature | str] | Feature | str | None) -> np.ndarray:
-    """Return a finite numeric matrix for one already prepared sequence."""
-    feature_names = [feature.value for feature in normalise_features(features)]
-    return sequence.frame[feature_names].fillna(0.0).to_numpy(dtype=float)
+def feature_matrix(sequence: PreparedSequence, features=None) -> np.ndarray:
+    """Return only finite modelling observations; never impute missing movement."""
+    matrix = sequence.frame[list(model_feature_names(features))].to_numpy(dtype=float)
+    if not np.isfinite(matrix).all():
+        raise ValueError("Prepared sequence contains non-finite movement features.")
+    return matrix

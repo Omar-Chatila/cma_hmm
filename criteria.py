@@ -23,14 +23,24 @@ try:  # Support both package and repository-root imports.
     )
     from .annotation import AnnotationResult, BaseAnnotator
 except ImportError:  # pragma: no cover - direct repository-root usage
-    from _segmentation_core import (  # type: ignore[no-redef]
-        CriterionConfig,
-        CriterionType,
-        CsvAnnotationOptions,
-        SegmentationRule,
-        SegmentPreference,
-        annotate_trajectory_csv,
-    )
+    try:
+        from _segmentation_core import (  # type: ignore[no-redef]
+            CriterionConfig,
+            CriterionType,
+            CsvAnnotationOptions,
+            SegmentationRule,
+            SegmentPreference,
+            annotate_trajectory_csv,
+        )
+    except ModuleNotFoundError:
+        from hmmcma._segmentation_core import (  # type: ignore[no-redef]
+            CriterionConfig,
+            CriterionType,
+            CsvAnnotationOptions,
+            SegmentationRule,
+            SegmentPreference,
+            annotate_trajectory_csv,
+        )
     from annotation import AnnotationResult, BaseAnnotator
 
 
@@ -168,7 +178,7 @@ class CriterionAnnotator(BaseAnnotator):
         values = pd.Series(np.nan, index=range(len(timestamps)), dtype=float)
         valid = ~timestamps.isna()
         if valid.any():
-            values.loc[valid] = timestamps[valid].asi8 / 1_000_000_000
+            values.loc[valid] = (timestamps[valid] - pd.Timestamp(0, tz=timestamps.tz)).total_seconds().to_numpy()
         return values
 
     @staticmethod

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Iterable
+from time import perf_counter
 
 import geopandas as gpd
 import pandas as pd
@@ -12,12 +13,12 @@ from sklearn.preprocessing import StandardScaler
 
 try:  # Support both package and repository-root imports.
     from .annotation import AnnotationResult, BaseAnnotator
-    from .models import fit_gaussian_hmm
-    from .preprocessing import ColumnConfig, Feature, feature_matrix, normalise_features
+    from .models import fit_gaussian_hmm, fit_sampling_models
+    from .preprocessing import ColumnConfig, Feature, feature_matrix, normalise_features, model_feature_names
 except ImportError:  # pragma: no cover - exercised by direct script usage
     from annotation import AnnotationResult, BaseAnnotator
-    from models import fit_gaussian_hmm
-    from preprocessing import ColumnConfig, Feature, feature_matrix, normalise_features
+    from models import fit_gaussian_hmm, fit_sampling_models
+    from preprocessing import ColumnConfig, Feature, feature_matrix, normalise_features, model_feature_names
 
 
 class HMM(BaseAnnotator):
@@ -36,14 +37,27 @@ class HMM(BaseAnnotator):
         max_gap_factor: float = 5.0,
         n_iter: int = 500,
         random_seeds=range(10),
+        sampling_rtol: float = 0.1,
+        sampling_atol: float = 1.0,
+        min_direction_distance: float = 0.0,
+        sampling_interval_seconds: float | None = None,
+        sampling_model_scope: str = "by_rate",
+        split_by_sampling: bool = True,
     ):
-        super().__init__(features=features, max_gap_factor=max_gap_factor)
+        super().__init__(features=features, max_gap_factor=max_gap_factor,
+                         sampling_rtol=sampling_rtol, sampling_atol=sampling_atol,
+                         min_direction_distance=min_direction_distance,
+                         sampling_interval_seconds=sampling_interval_seconds,
+                         split_by_sampling=split_by_sampling)
         if num_states < 1:
             raise ValueError("num_states must be at least one.")
         self.num_states = num_states
         self.scale = scale
         self.n_iter = n_iter
         self.random_seeds = tuple(random_seeds)
+        if sampling_model_scope not in {"shared", "by_rate"}:
+            raise ValueError("sampling_model_scope must be 'shared' or 'by_rate'.")
+        self.sampling_model_scope = sampling_model_scope
 
     def evaluation_segment_basis(self) -> str:
         return "state_run"
@@ -51,71 +65,80 @@ class HMM(BaseAnnotator):
     def evaluation_metadata(self, annotation) -> dict:
         return {"configured_num_states": self.num_states}
 
+    def observation_arrays(self, prepared):
+        return [feature_matrix(sequence, self.features) for sequence in prepared.sequences]
+
+    def fit_models(self, arrays, sequences):
+        names = model_feature_names(self.features)
+        ordering = names.index("speed") if "speed" in names else 0
+        return fit_sampling_models(
+            arrays, sequences, self.num_states, self.n_iter, self.random_seeds,
+            self.scale, self.sampling_rtol, self.sampling_atol, ordering, feature_names=names,
+            sampling_model_scope=self.sampling_model_scope)
+
     def annotate(self, trajectory_collection: mpd.TrajectoryCollection) -> AnnotationResult:
+        started = perf_counter()
+        print("[HMM] preprocessing starting", flush=True)
         prepared = self.prepare(trajectory_collection)
+        print(f"[HMM] preprocessing finished: points={len(prepared.points)} "
+              f"sequences={len(prepared.sequences)} elapsed={perf_counter() - started:.2f}s", flush=True)
         self.initialise_annotations(prepared)
         feature_list = normalise_features(self.features)
-        arrays = [feature_matrix(sequence, feature_list) for sequence in prepared.sequences]
+        arrays = self.observation_arrays(prepared)
         if not arrays:
-            raise ValueError("No sequences with at least two valid UTM observations are available.")
+            raise ValueError("No feature-complete trajectory sequences are available.")
 
-        scaler = StandardScaler().fit(np.vstack(arrays)) if self.scale else None
-        model_arrays = [scaler.transform(array) for array in arrays] if scaler is not None else arrays
-        model, fit_metadata = fit_gaussian_hmm(
-            model_arrays,
-            n_components=self.num_states,
-            n_iter=self.n_iter,
-            random_seeds=self.random_seeds,
-        )
-
-        # Stable ordering is especially helpful for interpretation.  If speed
-        # was not selected, fall back to the first requested feature.
-        ordering_index = feature_list.index(Feature.SPEED) if Feature.SPEED in feature_list else 0
-        raw_stacked = np.vstack(model_arrays)
-        raw_states = model.predict(raw_stacked, [len(array) for array in model_arrays])
-        state_values = []
-        for state in range(self.num_states):
-            values = raw_stacked[raw_states == state, ordering_index]
-            # A fitted HMM can leave a state unvisited on short data.  Keep its
-            # label deterministic by sorting such states last.
-            state_values.append(float(np.mean(values)) if len(values) else float("inf"))
-        order = np.argsort(state_values)
-        mapping = {int(old): int(new) for new, old in enumerate(order)}
-
-        labels_by_row: dict[int, int] = {}
-        segment_by_row: dict[int, int] = {}
-        for segment_id, (sequence, values) in enumerate(zip(prepared.sequences, model_arrays)):
+        print("[HMM] model fitting starting", flush=True)
+        fits, fit_metadata = self.fit_models(arrays, prepared.sequences)
+        print("[HMM] model fitting finished; prediction and posteriors starting", flush=True)
+        labels_by_row, raw_by_row, group_by_row = {}, {}, {}
+        posterior_by_row = {}
+        for i, sequence in enumerate(prepared.sequences):
+            if i not in fits:
+                continue
+            if i == 0 or i % 100 == 0 or i == len(prepared.sequences) - 1:
+                print(f"[HMM] predicting sequence={i + 1}/{len(prepared.sequences)} "
+                      f"observations={len(sequence.row_ids)}", flush=True)
+            model, values, mapping, group_id = fits[i]
             states = model.predict(values)
-            for row_id, state in zip(sequence.row_ids, states):
+            posteriors = model.predict_proba(values)
+            for row_id, state, posterior in zip(sequence.row_ids, states, posteriors):
                 labels_by_row[int(row_id)] = mapping[int(state)]
-                segment_by_row[int(row_id)] = segment_id
-
+                raw_by_row[int(row_id)] = int(state)
+                group_by_row[int(row_id)] = group_id
+                posterior_by_row[int(row_id)] = posterior[sorted(mapping, key=mapping.get)]
+        print("[HMM] prediction finished; attaching labels and posteriors", flush=True)
         row_ids = prepared.points["_hmmcma_row_id"]
         labels = row_ids.map(labels_by_row).fillna(-1).astype(int)
         prepared.points["state"] = labels
         prepared.points["cluster"] = labels
-        prepared.points["segment_id"] = row_ids.map(segment_by_row).fillna(-1).astype(int)
-        # HMM has no change-point estimation, but the common column remains so
-        # HMM and BCPA output can be consumed interchangeably.
-        prepared.points["change_point"] = False
-
-        state_names = {state: f"state_{state}" for state in range(self.num_states)}
-        if Feature.SPEED in feature_list and self.num_states == 3:
-            state_names = {0: "resting", 1: "foraging", 2: "traveling"}
+        prepared.points["raw_state"] = labels
+        prepared.points["raw_model_state"] = row_ids.map(raw_by_row).fillna(-1).astype(int)
+        prepared.points["sampling_group_id"] = row_ids.map(group_by_row).fillna(-1).astype(int)
+        for state in range(self.num_states):
+            prepared.points[f"hmm_posterior_{state}"] = row_ids.map(
+                {row: posterior[state] for row, posterior in posterior_by_row.items()})
+        print("[HMM] building state runs", flush=True)
+        self.add_state_runs(prepared)
+        prepared.points["segment_id"] = prepared.points["state_run_id"]
+        changes = {}
+        for trajectory_id, group in prepared.points.groupby(prepared.id_col, sort=False):
+            internal = ((group["state_run_id"] != group["state_run_id"].shift())
+                        & (group["sequence_id"] == group["sequence_id"].shift())
+                        & (group["state"] >= 0) & (group["state"].shift() >= 0))
+            prepared.points.loc[group.index, "change_point"] = internal.to_numpy()
+            changes[trajectory_id] = group.loc[internal, prepared.time_col].tolist()
+        print("[HMM] rebuilding annotated trajectory collection", flush=True)
         result = AnnotationResult(
-            trajectory_collection=prepared.to_trajectory_collection(),
-            labels=labels.to_numpy(),
-            change_points={},
-            metadata={
-                "features": tuple(feature.value for feature in feature_list),
-                "model_state_mapping": mapping,
-                "state_values": state_values,
-                "state_names": state_names,
-                "scaler": scaler,
-                **fit_metadata,
-            },
-        )
-        return self.finalise_result(result)
+            trajectory_collection=prepared.to_trajectory_collection(), labels=labels.to_numpy(),
+            change_points=changes,
+            metadata={"features": tuple(f.value for f in feature_list),
+                      "state_names": {s: f"state_{s}" for s in range(self.num_states)},
+                      "preprocessing": prepared.metadata, **fit_metadata})
+        print("[HMM] annotation built; evaluation starting", flush=True)
+        result = self.finalise_result(result)
+        print(f"[HMM] annotation and evaluation finished in {perf_counter() - started:.2f}s", flush=True)
+        return result
 
 
 class HMMStateAnnotator:
@@ -133,6 +156,11 @@ class HMMStateAnnotator:
             raise ValueError("num_states must be at least one.")
         if max_gap_factor <= 0:
             raise ValueError("max_gap_factor must be positive.")
+        # Custom precomputed columns remain supported, but environmental IDs and
+        # known duplicate movement dimensions obey the modern feature policy.
+        known = [f for f in columns.feature_cols if getattr(f, "value", str(f)) in {v.value for v in Feature}]
+        if known:
+            normalise_features(known)
         self.columns = columns
         self.scale = scale
         self.num_states = num_states

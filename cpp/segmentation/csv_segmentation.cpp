@@ -70,6 +70,84 @@ private:
     std::unique_ptr<Criterion> criterion_;
 };
 
+// Exact finite expansion of the paper's Section 2 fraction criterion.
+// This reference implementation scans candidate segments in O(n^2 log n),
+// rather than claiming the paper's O(n log n) bound for stable criteria.
+// Headings are forward edges [start,end); the fraction denominator counts fixes.
+class FractionalHeadingCriterion : public Criterion
+{
+    double width_, fraction_;
+    struct RangeMax {
+        int n;
+        std::vector<int> maximum, lazy;
+        explicit RangeMax(int size) : n(size), maximum(4*size), lazy(4*size) {}
+        void add(int left, int right, int node, int low, int high) {
+            if (right < low || high < left) return;
+            if (left <= low && high <= right) { ++maximum[node]; ++lazy[node]; return; }
+            int mid = (low+high)/2;
+            add(left,right,2*node,low,mid); add(left,right,2*node+1,mid+1,high);
+            maximum[node] = lazy[node] + std::max(maximum[2*node], maximum[2*node+1]);
+        }
+        void add(int left, int right) { if (left <= right) add(left,right,1,0,n-1); }
+        int top() const { return maximum[1]; }
+    };
+public:
+    FractionalHeadingCriterion(double width, double fraction) : width_(width), fraction_(fraction) {
+        if (!std::isfinite(fraction) || fraction < 0 || fraction >= 1)
+            throw std::runtime_error("Heading outlier fraction must be finite and in [0,1)");
+    }
+    StartStop getStartStop(const Trajectory *trajectory) override {
+        int n = trajectory->getSize();
+        std::vector<double> heading(n-1), angles;
+        for (int i=0; i<n-1; ++i) {
+            Vec2 d = trajectory->getLocation(i+1) - trajectory->getLocation(i);
+            heading[i] = d.length2() == 0 ? std::numeric_limits<double>::quiet_NaN()
+                                         : std::atan2(d.y(),d.x());
+            if (std::isfinite(heading[i])) {
+                if (heading[i] < 0) heading[i] += 2*M_PI;
+                angles.push_back(heading[i]);
+            }
+        }
+        std::sort(angles.begin(),angles.end());
+        angles.erase(std::unique(angles.begin(),angles.end()),angles.end());
+        // Candidate circular arcs start at an observed heading. Inserting a
+        // sample increments all arcs containing it, including duplicate samples.
+        std::vector<std::vector<std::pair<int,int>>> ranges(n-1);
+        auto appendRange = [&](int i, double lo, double hi) {
+            int left = std::lower_bound(angles.begin(),angles.end(),lo-1e-12)-angles.begin();
+            int right = std::upper_bound(angles.begin(),angles.end(),hi+1e-12)-angles.begin()-1;
+            if (left<=right) ranges[i].push_back({left,right});
+        };
+        for (int i=0; i<n-1; ++i) if (std::isfinite(heading[i])) {
+            double lo = heading[i]-width_;
+            if (width_ >= 2*M_PI) ranges[i].push_back({0,static_cast<int>(angles.size())-1});
+            else if (lo >= 0) appendRange(i,lo,heading[i]);
+            else { appendRange(i,0,heading[i]); appendRange(i,lo+2*M_PI,2*M_PI); }
+        }
+        StartStop result; result.m.resize(n);
+        for (int end=1; end<n; ++end) {
+            RangeMax tree(std::max(1,static_cast<int>(angles.size())));
+            std::vector<bool> valid(end,false);
+            int finiteCount = 0;
+            for (int start=end-1; start>=0; --start) {
+                if (std::isfinite(heading[start])) ++finiteCount;
+                for (auto range : ranges[start]) tree.add(range.first,range.second);
+                int allowed = static_cast<int>(std::floor(fraction_*(end-start+1)+1e-12));
+                // Zero-length steps have no heading, as in the native wrapped
+                // range criterion, and do not become artificial direction outliers.
+                valid[start] = (finiteCount-tree.top()) <= allowed;
+            }
+            for (int start=0; start<end;) {
+                if (!valid[start]) { ++start; continue; }
+                int left=start;
+                while (start+1<end && valid[start+1]) ++start;
+                result.m[end].push_back({left,start}); ++start;
+            }
+        }
+        return result;
+    }
+};
+
 double checkedThreshold(const CriterionConfig &config)
 {
     if (!std::isfinite(config.threshold) || config.threshold < 0.0)
@@ -118,6 +196,9 @@ std::unique_ptr<Criterion> buildCriterion(const CriterionConfig &config)
     case CriterionType::HeadingWithOutliers:
         return std::make_unique<HeadingCriterionOutliers>(
             radians(checkedThreshold(config)), config.outlierCount);
+    case CriterionType::HeadingWithOutlierFraction:
+        return std::make_unique<FractionalHeadingCriterion>(
+            radians(checkedThreshold(config)), config.outlierFraction);
     case CriterionType::Disk:
         return std::make_unique<Disk_Criterion>(checkedThreshold(config));
     case CriterionType::Conjunction:
@@ -469,6 +550,13 @@ CriterionConfig CriterionConfig::headingWithOutliers(
     double degrees, unsigned int outliers)
 {
     return {CriterionType::HeadingWithOutliers, degrees, outliers, {}};
+}
+
+CriterionConfig CriterionConfig::headingWithOutlierFraction(double degrees, double fraction)
+{
+    CriterionConfig result{CriterionType::HeadingWithOutlierFraction, degrees, 0, {}};
+    result.outlierFraction = fraction;
+    return result;
 }
 
 CriterionConfig CriterionConfig::disk(double radiusMetres)

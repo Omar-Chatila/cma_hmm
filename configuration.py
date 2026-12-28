@@ -11,8 +11,11 @@ class SegmentationMethod(str, Enum):
     """Segmentation algorithms exposed through :class:`SegmentationBuilder`."""
 
     HMM = "hmm"
+    MOVEMENT_HMM = "movement_hmm"
     BCPA = "bcpa"
     BCPAHMM = "bcpahmm"
+    PELT_CLUSTERING = "pelt_clustering"
+    PELT_HMM = "pelt_hmm"
     CRITERIA = "criteria"
 
 
@@ -26,15 +29,19 @@ class SegmentationConfig:
     def create(self):
         """Create a fresh annotator from this configuration."""
         options = dict(self.parameters)
+        if self.method is SegmentationMethod.MOVEMENT_HMM:
+            from .movement_hmm import MovementHMM
+
+            return MovementHMM(**options)
         if self.method is SegmentationMethod.HMM:
             from .state_annotation import HMM
 
             return HMM(**options)
-        if self.method is SegmentationMethod.BCPA:
+        if self.method in {SegmentationMethod.BCPA, SegmentationMethod.PELT_CLUSTERING}:
             from .BCPA import BCPA
 
             return BCPA(**options)
-        if self.method is SegmentationMethod.BCPAHMM:
+        if self.method in {SegmentationMethod.BCPAHMM, SegmentationMethod.PELT_HMM}:
             from .hybrid_annotation import BCPAHMM
 
             return BCPAHMM(**options)
@@ -97,6 +104,10 @@ class SegmentationBuilder:
             **options,
         )
 
+    def movement_hmm(self, *, states: int = 3, **options: Any) -> "SegmentationBuilder":
+        """Gamma step lengths and signed von Mises turning angles."""
+        return self._select(SegmentationMethod.MOVEMENT_HMM, num_states=states, **options)
+
     def bcpahmm(self, *, states: int = 3, features=None, penalty: float = 5.0,
                 **options: Any) -> "SegmentationBuilder":
         return self._select(
@@ -106,6 +117,18 @@ class SegmentationBuilder:
             penalty=penalty,
             **options,
         )
+
+    def pelt_clustering(self, *, states: int = 3, features=None, penalty: float = 5.0,
+                        **options: Any) -> "SegmentationBuilder":
+        """PELT/RBF boundaries followed by clustering of segment descriptors."""
+        return self._select(SegmentationMethod.PELT_CLUSTERING, num_clusters=states,
+                            features=features, penalty=penalty, **options)
+
+    def pelt_hmm(self, *, states: int = 3, features=None, penalty: float = 5.0,
+                 **options: Any) -> "SegmentationBuilder":
+        """PELT/RBF boundaries with HMM posterior or Viterbi aggregation."""
+        return self._select(SegmentationMethod.PELT_HMM, num_states=states,
+                            features=features, penalty=penalty, **options)
 
     def criteria(self, *rules, observation_variance: float = 25.0,
                  **options: Any) -> "SegmentationBuilder":
@@ -126,7 +149,7 @@ class SegmentationBuilder:
 
     def states(self, count: int) -> "SegmentationBuilder":
         """Set the HMM state or BCPA cluster count for the selected method."""
-        key = "num_clusters" if self._method is SegmentationMethod.BCPA else "num_states"
+        key = "num_clusters" if self._method in {SegmentationMethod.BCPA, SegmentationMethod.PELT_CLUSTERING} else "num_states"
         if self._method is SegmentationMethod.CRITERIA:
             raise ValueError("Criteria segmentation derives states from its labelled rules.")
         self._parameters[key] = count
@@ -169,9 +192,10 @@ class SegmentationBuilder:
 
     @staticmethod
     def _default_parameters(method: SegmentationMethod) -> dict[str, Any]:
-        if method is SegmentationMethod.BCPA:
+        if method in {SegmentationMethod.BCPA, SegmentationMethod.PELT_CLUSTERING}:
             return {"num_clusters": 3}
-        if method in {SegmentationMethod.HMM, SegmentationMethod.BCPAHMM}:
+        if method in {SegmentationMethod.HMM, SegmentationMethod.MOVEMENT_HMM,
+                      SegmentationMethod.BCPAHMM, SegmentationMethod.PELT_HMM}:
             return {"num_states": 3}
         return {}
 

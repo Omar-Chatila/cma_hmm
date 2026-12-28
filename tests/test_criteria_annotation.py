@@ -106,6 +106,28 @@ class CriterionAnnotatorTest(unittest.TestCase):
             annotator.plot(output)
             self.assertGreater(output.stat().st_size, 0)
 
+    def test_shared_plot_can_write_each_trajectory_separately(self):
+        annotator = CriterionAnnotator(
+            [SegmentationRule("episode", CriterionConfig.minimum_hops(1))]
+        )
+        result = annotator.annotate(mixed_trajectory_collection())
+
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "combined.png"
+            individual = Path(directory) / "by_trajectory"
+            annotator.plot(
+                output,
+                annotation=result,
+                per_trajectory_dir=individual,
+            )
+
+            self.assertGreater(output.stat().st_size, 0)
+            self.assertEqual(
+                {path.name for path in individual.glob("*.png")},
+                {"fox.png", "hare.png"},
+            )
+            self.assertTrue(all(path.stat().st_size > 0 for path in individual.glob("*.png")))
+
     def test_legacy_csv_api_is_still_available(self):
         source = trajectory_collection().to_point_gdf().copy()
         source["timestamp"] = source.index
