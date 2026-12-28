@@ -54,8 +54,11 @@ For gamma step lengths and circular von Mises turning angles, use
 `MovementHMM(num_states=3).annotate(trajectory_collection)` or
 `SegmentationBuilder().movement_hmm(states=3).build().create()`.
 The model retains observed steps with undefined turns and supports an optional
-zero-length point mass. See the [model comparison](docs/movement-hmm-comparison.md)
-and [oystercatcher benchmark](docs/benchmarks/oystercatcher_movement_hmm/report.md).
+zero-length point mass. Import it with `from hmmcma import MovementHMM`.
+It uses projected distances in metres and signed turns in radians. Models are
+fitted independently by sampling rate; the first fix in each block remains
+unmodelled. Three states reproduce the segmentation configuration used by the
+movement-reconstruction studies.
 
 `BCPAHMM` fits the HMM normally, uses BCPA for temporal segment boundaries, and
 assigns one HMM state to each BCPA segment. Segment state assignment uses

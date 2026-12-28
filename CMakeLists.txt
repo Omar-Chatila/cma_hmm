@@ -62,3 +62,8 @@ install(
         state_annotation.py
     DESTINATION hmmcma
 )
+
+install(
+    FILES segmentationcma/__init__.py
+    DESTINATION segmentationcma
+)

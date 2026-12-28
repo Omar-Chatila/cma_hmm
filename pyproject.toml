@@ -7,7 +7,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "hmmcma"
-version = "1.2.1"
+version = "1.2.2"
 description = "Data-driven and criteria-based trajectory segmentation for MovingPandas"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -53,6 +53,7 @@ sdist.include = [
     "tests/test_configuration.py",
     "tests/test_legacy_hmm.py",
     "tests/test_movement_hmm.py",
+    "tests/test_sampling_features.py",
 ]
 sdist.exclude = [
     ".RData",
